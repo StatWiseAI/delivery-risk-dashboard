@@ -23,6 +23,7 @@ Run locally:
 Deploy: push this repo to GitHub, then deploy directly from
 https://share.streamlit.io (see STUDENT_GUIDE.md, Step 7).
 """
+import html
 import json
 import os
 import sys
@@ -31,8 +32,20 @@ import pandas as pd
 import plotly.express as px
 import streamlit as st
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+def _safe_has_secret(key):
+    try:
+        return key in st.secrets
+    except Exception:
+        return False
+
+
+BASE_DIR = os.path.join(os.path.dirname(__file__), "..")
+sys.path.insert(0, os.path.join(BASE_DIR, "src"))
+sys.path.insert(0, BASE_DIR)
 from predict import load_artifacts, predict_dataframe  # noqa: E402
+import statwise_theme as swt  # noqa: E402
+import statwise_ai as sw  # noqa: E402
+from data_preprocessing import build_target, engineer_features, clean  # noqa: E402
 
 try:
     from dotenv import load_dotenv
@@ -40,14 +53,13 @@ try:
 except ImportError:
     pass
 
-BASE_DIR = os.path.join(os.path.dirname(__file__), "..")
 PROCESSED_PATH = os.path.join(BASE_DIR, "data", "processed", "model_ready_data.csv")
 METRICS_PATH = os.path.join(BASE_DIR, "outputs", "metrics_summary.json")
 
-st.set_page_config(page_title="Delivery Risk Dashboard", layout="wide", page_icon="📦")
+swt.apply_skin("Delivery Risk Dashboard", "📦")
 
 # Streamlit Cloud: read the API key from st.secrets if present
-if "ANTHROPIC_API_KEY" in st.secrets if hasattr(st, "secrets") else False:
+if _safe_has_secret("ANTHROPIC_API_KEY") if hasattr(st, "secrets") else False:
     os.environ["ANTHROPIC_API_KEY"] = st.secrets["ANTHROPIC_API_KEY"]
 
 
@@ -71,6 +83,47 @@ def kpi_card(col, label, value, help_text=None):
     col.metric(label, value, help=help_text)
 
 
+REQUIRED_RAW_COLUMNS = [
+    "Days for shipping (real)", "Days for shipment (scheduled)",
+    "order date (DateOrders)", "Order Item Total", "Order Item Discount Rate",
+    "Order Item Profit Ratio", "Order Item Quantity", "Shipping Mode",
+    "Order Region", "Customer Segment", "Order Status",
+]
+
+
+def read_uploaded_csv(file):
+    file.seek(0)
+    try:
+        return pd.read_csv(file)
+    except UnicodeDecodeError:
+        file.seek(0)
+        return pd.read_csv(file, encoding="ISO-8859-1")
+
+
+def score_uploaded_data(file):
+    """Validate + score an uploaded raw DataCo-format CSV.
+    Returns (scored_df, error_message). Never raises."""
+    try:
+        raw = read_uploaded_csv(file)
+    except Exception as exc:
+        return None, f"Could not read the file as CSV ({exc})."
+    missing = [c for c in REQUIRED_RAW_COLUMNS if c not in raw.columns]
+    if missing:
+        return None, ("The uploaded file is missing required columns: "
+                      + ", ".join(f"`{c}`" for c in missing)
+                      + ". See the 📖 Data Structure tab for the expected format "
+                        "and a template CSV.")
+    try:
+        df = clean(engineer_features(build_target(raw)))
+        X = df.drop(columns=["Delivery_Risk_Category"])
+        model_bundle, preprocessor = load_artifacts()
+        scored = predict_dataframe(X, model_bundle, preprocessor)
+        scored["Actual_Risk"] = df["Delivery_Risk_Category"]
+        return scored, None
+    except Exception as exc:
+        return None, f"The upload could not be scored: {exc}"
+
+
 def main():
     st.title("📦 Delivery Risk Dashboard")
     st.caption(
@@ -80,7 +133,27 @@ def main():
     )
 
     metrics = load_metrics()
-    df = load_scored_data()
+
+    # ---------------- data source: bundled example or user upload ----------
+    with st.sidebar:
+        st.header("Data source")
+        source = st.radio("Choose a dataset", ["📖 Example dataset", "📤 Upload my data"])
+        df = None
+        if source == "📤 Upload my data":
+            upload = st.file_uploader("Upload a raw DataCo-format CSV", type=["csv"])
+            if upload is not None:
+                with st.spinner("Validating and scoring your data…"):
+                    up_df, up_err = score_uploaded_data(upload)
+                if up_err:
+                    st.error(up_err)
+                else:
+                    df = up_df
+                    st.success(f"Loaded {len(up_df):,} scored orders from your file.")
+            if df is None:
+                swt.note("Upload a CSV to score <b>your</b> data — the example "
+                         "dataset is shown in the meantime.", warn=True)
+        if df is None:
+            df = load_scored_data()
 
     # ---------------------------------------------------------------- Filters
     with st.sidebar:
@@ -116,7 +189,9 @@ def main():
 
     st.divider()
 
-    tab1, tab2, tab3 = st.tabs(["📊 Overview", "🌍 Regional & Shipping", "🤖 AI Agent"])
+    tab1, tab2, tab_ds, tab_ai, tab3 = st.tabs(
+        ["📊 Overview", "🌍 Regional & Shipping", "📖 Data Structure",
+         "✨ AI Insights", "🤖 AI Agent"])
 
     with tab1:
         col1, col2 = st.columns(2)
@@ -166,6 +241,34 @@ def main():
         fig5 = px.bar(top_features, orientation="h", title="Feature Importance (Top 10)")
         fig5.update_layout(showlegend=False, yaxis_title="", xaxis_title="Importance")
         st.plotly_chart(fig5, use_container_width=True)
+
+    with tab_ds:
+        st.subheader("📖 Data Structure")
+        st.caption("Variable dictionary for the data this app expects "
+                   "(from `data/DATA_DICTIONARY.md`).")
+        dict_md_path = os.path.join(BASE_DIR, "data", "DATA_DICTIONARY.md")
+        if os.path.exists(dict_md_path):
+            with open(dict_md_path) as f:
+                st.markdown(f.read())
+        else:
+            st.info("`data/DATA_DICTIONARY.md` not found in this repo.")
+        st.divider()
+        st.markdown("**⬇ Template CSV** — first 5 rows of the bundled example "
+                    "dataset (raw DataCo format):")
+        template = pd.read_csv(
+            os.path.join(BASE_DIR, "data", "sample", "DataCoSupplyChain_sample.csv"),
+            nrows=5)
+        st.download_button("⬇ Download template CSV",
+                           template.to_csv(index=False).encode("utf-8"),
+                           "delivery_risk_template.csv", "text/csv",
+                           key="dl_template")
+
+    with tab_ai:
+        ctx = sw.profile_summary(df)
+        fallback_html = ("<div class='sw-note'><b>Analytical summary of the active dataset</b>"
+                         " (aggregates only):<br><br><pre style='white-space:pre-wrap'>"
+                         + html.escape(ctx) + "</pre></div>")
+        sw.ai_tab(ctx, fallback_html, "delivery_risk")
 
     with tab3:
         st.subheader("🤖 Ask the Delivery Risk Assistant")
@@ -219,3 +322,6 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
+st.markdown("<div style='text-align:center;color:#8899a6;font-size:.8rem;padding:10px 0 20px'>📊 Built by <b>StatWise AI</b> · statwiseai.com · Business analytics &amp; AI agents</div>", unsafe_allow_html=True)
